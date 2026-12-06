@@ -1,0 +1,231 @@
+"""Poll configured X accounts and send Discord notifications for ticket posts."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# Support running both as `python3 watcher/main.py` and `python3 -m watcher.main`.
+_WATCHER_DIR = Path(__file__).resolve().parent
+if str(_WATCHER_DIR) not in sys.path:
+    sys.path.insert(0, str(_WATCHER_DIR))
+
+from fetch import fetch_latest  # noqa: E402
+from filter import is_target_post  # noqa: E402
+
+DEFAULT_WATCH_ACCOUNTS = "gkmas_official,ikizulive_staff"
+DEFAULT_WATCH_WINDOW_HOURS = 48.0
+STATE_FILE = Path("state/seen.json")
+MAX_SEEN_IDS = 200
+MAX_TEXT_LENGTH = 500
+INTER_ACCOUNT_DELAY_SECONDS = 60
+DISCORD_TIMEOUT_SECONDS = 20
+
+JST = timezone(timedelta(hours=9), name="JST")
+
+
+def _parse_iso_datetime(value: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_jst(dt: datetime) -> str:
+    return dt.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S JST")
+
+
+def _truncate_text(text: str, limit: int = MAX_TEXT_LENGTH) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _load_state(path: Path) -> tuple[dict[str, list[str]], bool]:
+    """Load seen state. Returns (state_dict, is_first_run)."""
+    if not path.exists():
+        return {}, True
+    with path.open("r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        return {}, False
+    state: dict[str, list[str]] = {}
+    for key, value in raw.items():
+        if isinstance(key, str) and isinstance(value, list):
+            state[key] = [str(item) for item in value][-MAX_SEEN_IDS:]
+    return state, False
+
+
+def _save_state(path: Path, state: dict[str, list[str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    trimmed = {
+        account: ids[-MAX_SEEN_IDS:] for account, ids in state.items()
+    }
+    tmp_path = path.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(trimmed, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    tmp_path.replace(path)
+
+
+def _send_discord_notification(
+    webhook_url: str,
+    account: str,
+    text: str,
+    url: str,
+    created_at: datetime,
+) -> None:
+    body = _truncate_text(text, MAX_TEXT_LENGTH)
+    posted_jst = _format_jst(created_at)
+    content = (
+        f"**@{account}** のチケット関連投稿\n"
+        f"投稿日時: {posted_jst}\n"
+        f"{body}\n"
+        f"{url}"
+    )
+    payload = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "xlivedetector-watcher/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=DISCORD_TIMEOUT_SECONDS) as resp:
+        resp.read()
+
+
+def _parse_accounts(raw: str) -> list[str]:
+    accounts: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.strip().lstrip("@")
+        if cleaned and cleaned not in accounts:
+            accounts.append(cleaned)
+    return accounts
+
+
+def main() -> int:
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        print("Error: DISCORD_WEBHOOK_URL is not set.", file=sys.stderr)
+        return 1
+
+    raw_accounts = os.environ.get("WATCH_ACCOUNTS", DEFAULT_WATCH_ACCOUNTS)
+    accounts = _parse_accounts(raw_accounts)
+    if not accounts:
+        print("Error: WATCH_ACCOUNTS contains no valid accounts.", file=sys.stderr)
+        return 1
+
+    raw_window = os.environ.get("WATCH_WINDOW_HOURS", str(DEFAULT_WATCH_WINDOW_HOURS))
+    try:
+        window_hours = float(raw_window)
+        if window_hours < 0:
+            raise ValueError("must be non-negative")
+    except ValueError as exc:
+        print(
+            f"Error: invalid WATCH_WINDOW_HOURS={raw_window!r}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    state, is_first_run = _load_state(STATE_FILE)
+    if is_first_run:
+        print(
+            f"State file {STATE_FILE} does not exist; initializing seen IDs without notifying."
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc - timedelta(hours=window_hours)
+
+    succeeded_accounts = 0
+    failed_accounts = 0
+
+    for idx, account in enumerate(accounts):
+        if idx > 0:
+            time.sleep(INTER_ACCOUNT_DELAY_SECONDS)
+
+        try:
+            posts = fetch_latest(account)
+        except Exception as exc:
+            failed_accounts += 1
+            print(f"Error fetching @{account}: {exc}", file=sys.stderr)
+            continue
+
+        succeeded_accounts += 1
+        seen_list = list(state.get(account, []))
+        seen_set = set(seen_list)
+
+        # Process oldest-to-newest so notifications arrive chronologically
+        # and newest IDs remain at the tail of seen_list.
+        ordered_posts = sorted(posts, key=lambda p: p.get("created_at", ""))
+
+        for post in ordered_posts:
+            post_id = str(post.get("id") or "").strip()
+            if not post_id:
+                continue
+
+            if post_id in seen_set:
+                continue
+
+            if is_first_run:
+                seen_list.append(post_id)
+                seen_set.add(post_id)
+                continue
+
+            created_dt = _parse_iso_datetime(str(post.get("created_at") or ""))
+            if created_dt is None or created_dt < cutoff_utc:
+                seen_list.append(post_id)
+                seen_set.add(post_id)
+                continue
+
+            text = str(post.get("text") or "")
+            if not is_target_post(text):
+                seen_list.append(post_id)
+                seen_set.add(post_id)
+                continue
+
+            url = str(post.get("url") or f"https://x.com/{account}/status/{post_id}")
+            try:
+                _send_discord_notification(
+                    webhook_url=webhook_url,
+                    account=account,
+                    text=text,
+                    url=url,
+                    created_at=created_dt,
+                )
+                seen_list.append(post_id)
+                seen_set.add(post_id)
+                print(f"Notified @{account} post {post_id}")
+            except Exception as exc:
+                print(
+                    f"Error sending Discord notification for @{account} post {post_id}: {exc}",
+                    file=sys.stderr,
+                )
+
+        state[account] = seen_list[-MAX_SEEN_IDS:]
+
+    if succeeded_accounts == 0:
+        print("Error: failed to fetch all configured accounts.", file=sys.stderr)
+        return 1
+
+    _save_state(STATE_FILE, state)
+    print(
+        f"Completed: {succeeded_accounts} account(s) succeeded, "
+        f"{failed_accounts} account(s) failed."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
