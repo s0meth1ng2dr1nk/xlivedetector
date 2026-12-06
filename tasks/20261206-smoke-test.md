@@ -17,3 +17,5 @@ repository root.
 
 ## Acceptance criteria
 - `SMOKE_TEST.md` exists at the repository root with the content above.
+
+<!-- run 2: retrigger after workflow fix (added --dangerously-skip-permissions) -->
