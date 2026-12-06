@@ -96,6 +96,7 @@ jobs:
             echo "Follow the task below exactly. Work only inside this repository working tree."
             echo "Do not modify anything under .github/ or tasks/. Do not print, read, or use any API keys or secrets."
             echo "When finished, end with a short summary of what you changed and how you verified it."
+            echo "IMPORTANT: Write that final summary in Japanese. It will be quoted verbatim in the pull request body, and the repository owner reads Japanese only."
             echo
             echo "----- TASK -----"
             cat "$TASK_FILE"
@@ -116,16 +117,17 @@ jobs:
         run: |
           set -euo pipefail
           rm -f agent-prompt.txt agy-help.txt
-          git add -A -- . ':!tasks' ':!.github'
+          git add -A -- . ':!tasks' ':!.github' ':!agent-output.txt'
           if git diff --cached --quiet; then
             echo "Agent produced no file changes."
             {
-              echo "The Neon agent run for \`${{ steps.task.outputs.task_file }}\` finished without file changes."
+              echo "Neonエージェントの実行が完了しましたが、ファイルの変更はありませんでした。"
+              echo "タスクファイル: \`${{ steps.task.outputs.task_file }}\`"
               echo
-              echo "----- agent output (tail) -----"
+              echo "----- エージェント出力（末尾） -----"
               tail -n 120 agent-output.txt || true
             } > issue-body.md
-            gh issue create --title "Neon Agent: no changes for ${{ steps.task.outputs.task_file }}" --body-file issue-body.md
+            gh issue create --title "Neon Agent: 変更なし ${{ steps.task.outputs.task_file }}" --body-file issue-body.md
             exit 0
           fi
           git config user.name "github-actions[bot]"
@@ -133,10 +135,10 @@ jobs:
           git commit -m "Neon agent: ${{ steps.task.outputs.task_file }}"
           git push origin "${{ steps.task.outputs.branch }}"
           {
-            echo "Automated PR by the Neon agent (Gemini 4 Neon via Antigravity CLI, Standard tier)."
-            echo "Task file: \`${{ steps.task.outputs.task_file }}\`"
+            echo "Neonエージェント（Gemini 4 Neon / Antigravity CLI / Standard tier）による自動PRです。"
+            echo "タスクファイル: \`${{ steps.task.outputs.task_file }}\`"
             echo
-            echo "----- agent output (tail) -----"
+            echo "----- エージェントの作業サマリ -----"
             tail -n 120 agent-output.txt || true
           } > pr-body.md
           gh pr create --base main --head "${{ steps.task.outputs.branch }}" \
@@ -149,11 +151,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           {
-            echo "The Neon agent workflow failed."
-            echo "Task file: \`${{ steps.task.outputs.task_file }}\`"
-            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "Neonエージェントのワークフローが失敗しました。"
+            echo "タスクファイル: \`${{ steps.task.outputs.task_file }}\`"
+            echo "実行ログ: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo
-            echo "----- agent output (tail) -----"
-            tail -n 120 agent-output.txt 2>/dev/null || echo "(no agent output captured)"
+            echo "----- エージェント出力（末尾） -----"
+            tail -n 120 agent-output.txt 2>/dev/null || echo "（エージェント出力なし）"
           } > issue-body.md
-          gh issue create --title "Neon Agent FAILED: ${{ steps.task.outputs.task_file }}" --body-file issue-body.md || true
+          gh issue create --title "Neon Agent 失敗: ${{ steps.task.outputs.task_file }}" --body-file issue-body.md || true
