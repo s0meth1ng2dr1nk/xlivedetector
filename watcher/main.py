@@ -172,23 +172,24 @@ def main() -> int:
 
         for post in ordered_posts:
             post_id = str(post.get("id") or "").strip()
-            if not post_id:
+            if not post_id or post_id in seen_set:
                 continue
 
-            is_new = post_id not in seen_set
-            if is_new:
+            if is_first_run:
                 seen_list.append(post_id)
                 seen_set.add(post_id)
-
-            if is_first_run or not is_new:
                 continue
 
             created_dt = _parse_iso_datetime(str(post.get("created_at") or ""))
             if created_dt is None or created_dt < cutoff_utc:
+                seen_list.append(post_id)
+                seen_set.add(post_id)
                 continue
 
             text = str(post.get("text") or "")
             if not is_target_post(text):
+                seen_list.append(post_id)
+                seen_set.add(post_id)
                 continue
 
             url = str(post.get("url") or f"https://x.com/{account}/status/{post_id}")
@@ -200,12 +201,16 @@ def main() -> int:
                     url=url,
                     created_at=created_dt,
                 )
-                print(f"Notified @{account} post {post_id}")
-            except (urllib.error.URLError, OSError) as exc:
+            except Exception as exc:
                 print(
                     f"Error sending Discord notification for @{account} post {post_id}: {exc}",
                     file=sys.stderr,
                 )
+                continue
+
+            seen_list.append(post_id)
+            seen_set.add(post_id)
+            print(f"Notified @{account} post {post_id}")
 
         state[account] = seen_list[-MAX_SEEN_IDS:]
 
