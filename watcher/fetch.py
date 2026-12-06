@@ -7,6 +7,7 @@ import html
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -24,6 +25,8 @@ SYNDICATION_URL = (
 )
 
 REQUEST_TIMEOUT = 20
+RSS_MAX_ATTEMPTS = 3
+RSS_RETRY_DELAY_SECONDS = 30
 
 _TAG_BR_RE = re.compile(r"<(?:br\s*/?|/p|/div)>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -296,18 +299,21 @@ def _fetch_from_syndication(screen_name: str, limit: int) -> list[dict]:
 def fetch_latest(screen_name: str, limit: int = 20) -> list[dict]:
     """Fetch latest original posts by screen_name.
 
-    Tries FxTwitter RSS first, then falls back to Twitter Syndication.
-    Raises RuntimeError if both methods fail.
+    Tries FxTwitter RSS first (up to RSS_MAX_ATTEMPTS attempts), then falls
+    back to Twitter Syndication once. Raises RuntimeError if both methods fail.
     """
     screen_name = screen_name.strip().lstrip("@")
     if not screen_name:
         raise ValueError("screen_name must not be empty")
 
     rss_error: Exception | None = None
-    try:
-        return _fetch_from_fxtwitter_rss(screen_name, limit)
-    except Exception as exc:
-        rss_error = exc
+    for attempt in range(1, RSS_MAX_ATTEMPTS + 1):
+        try:
+            return _fetch_from_fxtwitter_rss(screen_name, limit)
+        except Exception as exc:
+            rss_error = exc
+            if attempt < RSS_MAX_ATTEMPTS:
+                time.sleep(RSS_RETRY_DELAY_SECONDS)
 
     try:
         return _fetch_from_syndication(screen_name, limit)
