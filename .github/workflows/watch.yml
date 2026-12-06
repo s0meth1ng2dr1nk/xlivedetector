@@ -27,6 +27,7 @@ jobs:
         shell: bash
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WATCH_ACCOUNTS: "s0meth1ng2dr1nk,gkmas_official,ikizulive_staff"
         run: python3 watcher/main.py
 
       - name: Commit seen state
