@@ -1,4 +1,4 @@
-# Fix watcher review findings (retry, empty-feed fallback, seen-on-success)
+# Fix watcher review findings (RSS retry, seen-on-success)
 
 ## Context
 Follow-up fixes for the watcher implemented in `watcher/` (PR #4).
@@ -9,10 +9,10 @@ Apply these three changes. Do not change unrelated behavior.
   up to 3 total attempts, waiting about 30 seconds between attempts.
   FxTwitter failures are usually transient (e.g. a one-off 404), so retrying
   the primary source is preferred over jumping to the fallback.
-- If all RSS attempts fail, OR the RSS result is an EMPTY list (every item
-  filtered out as another account's post / a reply — suspicious for these
-  accounts, treat as a fetch failure), then try the syndication fallback
-  once, as currently implemented (429 = raise immediately, no retry).
+- If all RSS attempts fail, then try the syndication fallback once, as
+  currently implemented (429 = raise immediately, no retry).
+- An EMPTY list from the RSS fetch (every item filtered out) is a NORMAL
+  result, not a failure: return it as-is and do NOT fall back.
 - Keep the existing return format and the `__main__` live-test block.
 
 ## Change 2 — `watcher/main.py`: mark seen only after successful notification
@@ -40,6 +40,6 @@ Apply these three changes. Do not change unrelated behavior.
 - Verify with mocks (in-memory, no real network/Discord) and report results:
   1. RSS fails once then succeeds -> posts returned, no fallback used.
   2. RSS returns a feed whose items are all other accounts' posts ->
-     syndication fallback is attempted.
+     empty list returned, syndication fallback is NOT attempted.
   3. Discord send raises for a matched post -> that post ID is NOT in the
      saved seen state; a non-matching post from the same run IS saved.
