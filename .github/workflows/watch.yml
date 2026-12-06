@@ -1,11 +1,12 @@
 name: X Watcher
 
-# Daily poll of watched X accounts -> Discord notification for ticket posts.
-# Runs at 09:00 UTC (18:00 JST). Manual run: Actions tab -> X Watcher -> Run workflow.
+# Hourly poll of watched X accounts -> Discord notification for ticket posts.
+# Runs at minute 19 of every hour, 23:00-14:00 UTC (08:19-23:19 JST).
+# Manual run: Actions tab -> X Watcher -> Run workflow.
 
 on:
   schedule:
-    - cron: "0 9 * * *"
+    - cron: "19 23,0-14 * * *"
   workflow_dispatch:
 
 permissions:
@@ -44,3 +45,4 @@ jobs:
               git push origin main
             fi
           fi
+
