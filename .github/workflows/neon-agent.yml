@@ -105,7 +105,7 @@ jobs:
             MODEL_FLAG="--model gemini-4-neon"
           fi
           echo "MODEL_FLAG=$MODEL_FLAG"
-          agy -p "$(cat agent-prompt.txt)" --add-dir "$GITHUB_WORKSPACE" --print-timeout 45m $MODEL_FLAG 2>&1 | tee agent-output.txt
+          agy -p "$(cat agent-prompt.txt)" --add-dir "$GITHUB_WORKSPACE" --print-timeout 45m --dangerously-skip-permissions $MODEL_FLAG 2>&1 | tee agent-output.txt
           exit "${PIPESTATUS[0]}"
 
       - name: Commit changes and open PR
