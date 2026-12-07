@@ -80,24 +80,12 @@ def _save_state(path: Path, state: dict[str, list[str]]) -> None:
     tmp_path.replace(path)
 
 
-def _send_discord_notification(
+def _post_discord_message(
     webhook_url: str,
-    account: str,
-    text: str,
-    url: str,
-    created_at: datetime,
-    post_id: str | None = None,
+    content: str,
+    target: str,
 ) -> None:
-    body = _truncate_text(text, MAX_TEXT_LENGTH)
-    posted_jst = _format_jst(created_at)
-    content = (
-        f"**@{account}** のチケット関連投稿\n"
-        f"投稿日時: {posted_jst}\n"
-        f"{body}\n"
-        f"{url}"
-    )
     payload = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
-    target = f"@{account} post {post_id}" if post_id else f"@{account}"
     last_error: Exception | None = None
 
     for attempt in range(1, DISCORD_MAX_ATTEMPTS + 1):
@@ -145,10 +133,44 @@ def _send_discord_notification(
             time.sleep(DISCORD_RETRY_DELAY_SECONDS)
 
     raise RuntimeError(
-        f"Failed to send Discord notification for {target} "
+        f"Failed to send Discord message for {target} "
         f"after {DISCORD_MAX_ATTEMPTS} attempts: "
         f"{type(last_error).__name__}: {last_error}"
     ) from last_error
+
+
+def _send_discord_notification(
+    webhook_url: str,
+    account: str,
+    text: str,
+    url: str,
+    created_at: datetime,
+    post_id: str | None = None,
+) -> None:
+    body = _truncate_text(text, MAX_TEXT_LENGTH)
+    posted_jst = _format_jst(created_at)
+    content = (
+        f"**@{account}** のチケット関連投稿\n"
+        f"投稿日時: {posted_jst}\n"
+        f"{body}\n"
+        f"{url}"
+    )
+    target = f"@{account} post {post_id}" if post_id else f"@{account}"
+    _post_discord_message(
+        webhook_url=webhook_url,
+        content=content,
+        target=target,
+    )
+
+
+def _send_discord_heartbeat(webhook_url: str, run_at: datetime) -> None:
+    timestamp_jst = run_at.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
+    content = f"🟢 X監視チェック実行（{timestamp_jst}）"
+    _post_discord_message(
+        webhook_url=webhook_url,
+        content=content,
+        target="heartbeat",
+    )
 
 
 def _parse_accounts(raw: str) -> list[str]:
@@ -279,6 +301,13 @@ def main() -> int:
     ]
 
     if succeeded_accounts == 0:
+        try:
+            _send_discord_heartbeat(webhook_url=webhook_url, run_at=now_utc)
+        except Exception as exc:
+            print(
+                f"Error sending Discord heartbeat: {exc}",
+                file=sys.stderr,
+            )
         print(
             f"Error: failed to fetch all configured accounts "
             f"(failed: {_format_account_list(failed_accounts)}; "
@@ -290,12 +319,22 @@ def main() -> int:
         return 1
 
     _save_state(STATE_FILE, state)
+    heartbeat_failed = False
+    try:
+        _send_discord_heartbeat(webhook_url=webhook_url, run_at=now_utc)
+    except Exception as exc:
+        heartbeat_failed = True
+        print(
+            f"Error sending Discord heartbeat: {exc}",
+            file=sys.stderr,
+        )
+
     print(
         f"Completed: {succeeded_accounts} account(s) succeeded, "
         f"{len(failed_accounts)} account(s) failed, "
         f"{len(failed_sends)} notification(s) failed to send."
     )
-    if non_exempt_failed or failed_sends:
+    if non_exempt_failed or failed_sends or heartbeat_failed:
         failure_reasons: list[str] = []
         if non_exempt_failed:
             failure_reasons.append(
@@ -312,6 +351,8 @@ def main() -> int:
                 f"Discord notification send failure(s) "
                 f"({len(failed_sends)}: {failed_send_desc})"
             )
+        if heartbeat_failed:
+            failure_reasons.append("Discord heartbeat send failure")
         print(
             f"Error: {'; '.join(failure_reasons)}. "
             f"State was saved for succeeded accounts. Exiting with code 1.",

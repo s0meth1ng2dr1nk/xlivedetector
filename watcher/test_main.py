@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ import main as watcher_main  # noqa: E402
 
 TICKET_TEXT = "【チケット情報】ライブ公演のチケット先行抽選受付が開始！10/12(日)23:59まで申込受付中"
 NON_TICKET_TEXT = "本日もおつかれさまでした！"
+HEARTBEAT_RE = re.compile(r"^🟢 X監視チェック実行（\d{4}-\d{2}-\d{2} \d{2}:\d{2} JST）$")
 
 
 class _FakeHTTPResponse:
@@ -142,20 +144,20 @@ class TestWatcherMain(unittest.TestCase):
         )
 
         self.assertEqual(code, 0)
-        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(len(sent_payloads), 2)
         self.assertIn("@acc1", sent_payloads[0]["content"])
+        self.assertRegex(sent_payloads[1]["content"], HEARTBEAT_RE)
         self.assertEqual(self._read_state(), {"acc1": ["101"], "acc2": ["201"]})
         self.assertEqual(sleeps, [watcher_main.INTER_ACCOUNT_DELAY_SECONDS])
 
     def test_all_accounts_succeed_no_matched_posts(self) -> None:
-        urlopen_calls = 0
+        sent_payloads: list[dict] = []
 
         def fake_fetch(account: str) -> list[dict]:
             return [_make_post(f"{account}-1", account, NON_TICKET_TEXT)]
 
         def fake_urlopen(req, timeout=None):
-            nonlocal urlopen_calls
-            urlopen_calls += 1
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
             return _FakeHTTPResponse(status=204)
 
         code, _out, _err, _sleeps = self._run_main(
@@ -168,7 +170,8 @@ class TestWatcherMain(unittest.TestCase):
         )
 
         self.assertEqual(code, 0)
-        self.assertEqual(urlopen_calls, 0)
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertRegex(sent_payloads[0]["content"], HEARTBEAT_RE)
         self.assertEqual(
             self._read_state(), {"acc1": ["acc1-1"], "acc2": ["acc2-1"]}
         )
@@ -195,8 +198,9 @@ class TestWatcherMain(unittest.TestCase):
         )
 
         self.assertEqual(code, 1)
-        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(len(sent_payloads), 2)
         self.assertIn("@acc_ok", sent_payloads[0]["content"])
+        self.assertRegex(sent_payloads[1]["content"], HEARTBEAT_RE)
         self.assertEqual(self._read_state(), {"acc_ok": ["301"]})
         self.assertIn("non-exempt account fetch failure", err)
 
@@ -222,22 +226,29 @@ class TestWatcherMain(unittest.TestCase):
         )
 
         self.assertEqual(code, 0)
-        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertIn("@acc_ok", sent_payloads[0]["content"])
+        self.assertRegex(sent_payloads[1]["content"], HEARTBEAT_RE)
         self.assertEqual(self._read_state(), {"acc_ok": ["401"]})
         self.assertIn("all exempt", err)
 
     def test_send_fails_twice_then_succeeds(self) -> None:
-        attempts = 0
+        notif_attempts = 0
+        heartbeat_calls = 0
 
         def fake_fetch(account: str) -> list[dict]:
             return [_make_post("501", account, TICKET_TEXT)]
 
         def fake_urlopen(req, timeout=None):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
+            nonlocal notif_attempts, heartbeat_calls
+            payload = json.loads(req.data.decode("utf-8"))
+            if HEARTBEAT_RE.match(payload["content"]):
+                heartbeat_calls += 1
+                return _FakeHTTPResponse(status=204)
+            notif_attempts += 1
+            if notif_attempts == 1:
                 raise _http_error(503, "Service Unavailable")
-            if attempts == 2:
+            if notif_attempts == 2:
                 raise urllib.error.URLError("temporary network blip")
             return _FakeHTTPResponse(status=204)
 
@@ -251,7 +262,8 @@ class TestWatcherMain(unittest.TestCase):
         )
 
         self.assertEqual(code, 0)
-        self.assertEqual(attempts, 3)
+        self.assertEqual(notif_attempts, 3)
+        self.assertEqual(heartbeat_calls, 1)
         self.assertEqual(self._read_state(), {"acc1": ["501"]})
         self.assertEqual(
             sleeps,
@@ -267,6 +279,7 @@ class TestWatcherMain(unittest.TestCase):
     def test_send_fails_all_attempts_keeps_unseen_saves_state_exits_1(self) -> None:
         sent_to_acc2 = 0
         acc1_attempts = 0
+        heartbeat_calls = 0
 
         def fake_fetch(account: str) -> list[dict]:
             if account == "acc1":
@@ -274,11 +287,14 @@ class TestWatcherMain(unittest.TestCase):
             return [_make_post("602", "acc2", TICKET_TEXT)]
 
         def fake_urlopen(req, timeout=None):
-            nonlocal sent_to_acc2, acc1_attempts
+            nonlocal sent_to_acc2, acc1_attempts, heartbeat_calls
             payload = json.loads(req.data.decode("utf-8"))
             if "@acc1" in payload["content"]:
                 acc1_attempts += 1
                 raise _http_error(500, "Internal Server Error")
+            if HEARTBEAT_RE.match(payload["content"]):
+                heartbeat_calls += 1
+                return _FakeHTTPResponse(status=204)
             sent_to_acc2 += 1
             return _FakeHTTPResponse(status=204)
 
@@ -294,6 +310,7 @@ class TestWatcherMain(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(acc1_attempts, watcher_main.DISCORD_MAX_ATTEMPTS)
         self.assertEqual(sent_to_acc2, 1)
+        self.assertEqual(heartbeat_calls, 1)
         # acc1 post 601 stays unseen; acc2 post 602 is saved as seen.
         self.assertEqual(self._read_state(), {"acc1": [], "acc2": ["602"]})
         self.assertEqual(
@@ -333,12 +350,14 @@ class TestWatcherMain(unittest.TestCase):
     def test_all_fetches_fail_exits_1_without_saving_state(self) -> None:
         initial_state = {"acc1": ["existing-1"]}
         self._write_state(initial_state)
+        sent_payloads: list[dict] = []
 
         def fake_fetch(account: str) -> list[dict]:
             raise RuntimeError("RSS down")
 
         def fake_urlopen(req, timeout=None):
-            raise AssertionError("urlopen should not be called when all fetches fail")
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(status=204)
 
         code, _out, err, _sleeps = self._run_main(
             env={
@@ -350,7 +369,102 @@ class TestWatcherMain(unittest.TestCase):
         )
 
         self.assertEqual(code, 1)
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertRegex(sent_payloads[0]["content"], HEARTBEAT_RE)
         self.assertEqual(self._read_state(), initial_state)
+        self.assertIn("failed to fetch all configured accounts", err)
+
+    def test_heartbeat_fails_all_attempts_exits_1(self) -> None:
+        notif_calls = 0
+        heartbeat_attempts = 0
+
+        def fake_fetch(account: str) -> list[dict]:
+            return [_make_post("801", account, TICKET_TEXT)]
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal notif_calls, heartbeat_attempts
+            payload = json.loads(req.data.decode("utf-8"))
+            if HEARTBEAT_RE.match(payload["content"]):
+                heartbeat_attempts += 1
+                raise _http_error(503, "Service Unavailable")
+            notif_calls += 1
+            return _FakeHTTPResponse(status=204)
+
+        code, _out, err, sleeps = self._run_main(
+            env={
+                "WATCH_ACCOUNTS": "acc1",
+                "WATCH_FAIL_EXEMPT_ACCOUNTS": "",
+            },
+            fetch_side_effect=fake_fetch,
+            urlopen_side_effect=fake_urlopen,
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(notif_calls, 1)
+        self.assertEqual(heartbeat_attempts, watcher_main.DISCORD_MAX_ATTEMPTS)
+        self.assertEqual(self._read_state(), {"acc1": ["801"]})
+        self.assertEqual(
+            sleeps,
+            [
+                watcher_main.DISCORD_RETRY_DELAY_SECONDS,
+                watcher_main.DISCORD_RETRY_DELAY_SECONDS,
+            ],
+        )
+        self.assertIn("[discord] heartbeat attempt 1/3: HTTP 503", err)
+        self.assertIn("[discord] heartbeat attempt 3/3: HTTP 503", err)
+        self.assertIn("Discord heartbeat send failure", err)
+
+    def test_first_run_initializes_state_and_sends_heartbeat(self) -> None:
+        self.state_file.unlink()
+        sent_payloads: list[dict] = []
+
+        def fake_fetch(account: str) -> list[dict]:
+            return [_make_post("901", account, TICKET_TEXT)]
+
+        def fake_urlopen(req, timeout=None):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(status=204)
+
+        code, _out, _err, _sleeps = self._run_main(
+            env={
+                "WATCH_ACCOUNTS": "acc1",
+                "WATCH_FAIL_EXEMPT_ACCOUNTS": "",
+            },
+            fetch_side_effect=fake_fetch,
+            urlopen_side_effect=fake_urlopen,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertRegex(sent_payloads[0]["content"], HEARTBEAT_RE)
+        self.assertEqual(self._read_state(), {"acc1": ["901"]})
+
+    def test_all_fetches_fail_and_heartbeat_fails_exits_1_without_crashing(self) -> None:
+        initial_state = {"acc1": ["existing-1"]}
+        self._write_state(initial_state)
+        heartbeat_attempts = 0
+
+        def fake_fetch(account: str) -> list[dict]:
+            raise RuntimeError("RSS down")
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal heartbeat_attempts
+            heartbeat_attempts += 1
+            raise _http_error(500, "Internal Server Error")
+
+        code, _out, err, _sleeps = self._run_main(
+            env={
+                "WATCH_ACCOUNTS": "acc1",
+                "WATCH_FAIL_EXEMPT_ACCOUNTS": "",
+            },
+            fetch_side_effect=fake_fetch,
+            urlopen_side_effect=fake_urlopen,
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(heartbeat_attempts, watcher_main.DISCORD_MAX_ATTEMPTS)
+        self.assertEqual(self._read_state(), initial_state)
+        self.assertIn("Error sending Discord heartbeat", err)
         self.assertIn("failed to fetch all configured accounts", err)
 
 
