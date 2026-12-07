@@ -94,6 +94,7 @@ class TestWatcherMain(unittest.TestCase):
         env: dict[str, str],
         fetch_side_effect,
         urlopen_side_effect,
+        mock_heartbeat: bool = True,
     ) -> tuple[int, str, str, list[float]]:
         sleeps: list[float] = []
         stdout_buf = io.StringIO()
@@ -105,6 +106,14 @@ class TestWatcherMain(unittest.TestCase):
         }
         base_env.update(env)
 
+        heartbeat_cm = (
+            mock.patch.object(
+                watcher_main, "_send_discord_heartbeat", return_value=None
+            )
+            if mock_heartbeat
+            else contextlib.nullcontext()
+        )
+
         with (
             mock.patch.dict(os.environ, base_env, clear=True),
             mock.patch.object(watcher_main, "STATE_FILE", self.state_file),
@@ -113,6 +122,7 @@ class TestWatcherMain(unittest.TestCase):
                 watcher_main.urllib.request, "urlopen", side_effect=urlopen_side_effect
             ),
             mock.patch.object(watcher_main.time, "sleep", side_effect=sleeps.append),
+            heartbeat_cm,
             contextlib.redirect_stdout(stdout_buf),
             contextlib.redirect_stderr(stderr_buf),
         ):
@@ -352,6 +362,140 @@ class TestWatcherMain(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self._read_state(), initial_state)
         self.assertIn("failed to fetch all configured accounts", err)
+
+    def test_heartbeat_succeeds_sends_jst_timestamp_only_and_proceeds(self) -> None:
+        events: list[str] = []
+        sent_payloads: list[dict] = []
+
+        def fake_fetch(account: str) -> list[dict]:
+            events.append(f"fetch:{account}")
+            return [_make_post("801", account, TICKET_TEXT)]
+
+        def fake_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            sent_payloads.append(payload)
+            if len(sent_payloads) == 1:
+                events.append("heartbeat")
+            else:
+                events.append("notification")
+            return _FakeHTTPResponse(status=204)
+
+        code, _out, err, sleeps = self._run_main(
+            env={
+                "WATCH_ACCOUNTS": "acc1",
+                "WATCH_FAIL_EXEMPT_ACCOUNTS": "",
+            },
+            fetch_side_effect=fake_fetch,
+            urlopen_side_effect=fake_urlopen,
+            mock_heartbeat=False,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["heartbeat", "fetch:acc1", "notification"])
+        self.assertEqual(len(sent_payloads), 2)
+        heartbeat_payload = sent_payloads[0]
+        self.assertEqual(set(heartbeat_payload.keys()), {"content"})
+        self.assertRegex(
+            heartbeat_payload["content"],
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} JST$",
+        )
+        self.assertEqual(
+            watcher_main._format_heartbeat_jst(
+                datetime(2026, 12, 7, 12, 17, 45, tzinfo=timezone.utc)
+            ),
+            "2026-12-07 21:17 JST",
+        )
+        self.assertIn("@acc1", sent_payloads[1]["content"])
+        self.assertEqual(self._read_state(), {"acc1": ["801"]})
+        self.assertEqual(sleeps, [])
+        self.assertIn("[discord] heartbeat attempt 1/3: HTTP 204", err)
+
+    def test_heartbeat_fails_all_attempts_exits_1_without_fetching_or_saving_state(
+        self,
+    ) -> None:
+        initial_state = {"acc1": ["existing-1"]}
+        self._write_state(initial_state)
+        fetch_calls = 0
+        urlopen_attempts = 0
+
+        def fake_fetch(account: str) -> list[dict]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return [_make_post("901", account, TICKET_TEXT)]
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal urlopen_attempts
+            urlopen_attempts += 1
+            raise _http_error(503, "Service Unavailable")
+
+        code, _out, err, sleeps = self._run_main(
+            env={
+                "WATCH_ACCOUNTS": "acc1,acc2",
+                "WATCH_FAIL_EXEMPT_ACCOUNTS": "",
+            },
+            fetch_side_effect=fake_fetch,
+            urlopen_side_effect=fake_urlopen,
+            mock_heartbeat=False,
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(urlopen_attempts, watcher_main.DISCORD_MAX_ATTEMPTS)
+        self.assertEqual(fetch_calls, 0)
+        self.assertEqual(self._read_state(), initial_state)
+        self.assertEqual(
+            sleeps,
+            [
+                watcher_main.DISCORD_RETRY_DELAY_SECONDS,
+                watcher_main.DISCORD_RETRY_DELAY_SECONDS,
+            ],
+        )
+        self.assertIn("[discord] heartbeat attempt 1/3: HTTP 503", err)
+        self.assertIn("[discord] heartbeat attempt 2/3: HTTP 503", err)
+        self.assertIn("[discord] heartbeat attempt 3/3: HTTP 503", err)
+        self.assertIn("Error sending Discord heartbeat:", err)
+
+    def test_heartbeat_retries_then_succeeds_and_proceeds(self) -> None:
+        heartbeat_attempts = 0
+        fetch_calls = 0
+
+        def fake_fetch(account: str) -> list[dict]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return [_make_post("951", account, NON_TICKET_TEXT)]
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal heartbeat_attempts
+            heartbeat_attempts += 1
+            if heartbeat_attempts == 1:
+                raise _http_error(503, "Service Unavailable")
+            if heartbeat_attempts == 2:
+                raise urllib.error.URLError("temporary network blip")
+            return _FakeHTTPResponse(status=204)
+
+        code, _out, err, sleeps = self._run_main(
+            env={
+                "WATCH_ACCOUNTS": "acc1",
+                "WATCH_FAIL_EXEMPT_ACCOUNTS": "",
+            },
+            fetch_side_effect=fake_fetch,
+            urlopen_side_effect=fake_urlopen,
+            mock_heartbeat=False,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(heartbeat_attempts, 3)
+        self.assertEqual(fetch_calls, 1)
+        self.assertEqual(self._read_state(), {"acc1": ["951"]})
+        self.assertEqual(
+            sleeps,
+            [
+                watcher_main.DISCORD_RETRY_DELAY_SECONDS,
+                watcher_main.DISCORD_RETRY_DELAY_SECONDS,
+            ],
+        )
+        self.assertIn("[discord] heartbeat attempt 1/3: HTTP 503", err)
+        self.assertIn("[discord] heartbeat attempt 2/3:", err)
+        self.assertIn("[discord] heartbeat attempt 3/3: HTTP 204", err)
 
 
 if __name__ == "__main__":
