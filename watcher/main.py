@@ -20,6 +20,7 @@ from fetch import fetch_latest  # noqa: E402
 from filter import is_target_post  # noqa: E402
 
 DEFAULT_WATCH_ACCOUNTS = "gkmas_official,ikizulive_staff"
+DEFAULT_WATCH_FAIL_EXEMPT_ACCOUNTS = "s0meth1ng2dr1nk"
 DEFAULT_WATCH_WINDOW_HOURS = 48.0
 STATE_FILE = Path("state/seen.json")
 MAX_SEEN_IDS = 200
@@ -115,6 +116,10 @@ def _parse_accounts(raw: str) -> list[str]:
     return accounts
 
 
+def _format_account_list(accounts: list[str]) -> str:
+    return ", ".join(f"@{account}" for account in accounts) if accounts else "none"
+
+
 def main() -> int:
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook_url:
@@ -126,6 +131,11 @@ def main() -> int:
     if not accounts:
         print("Error: WATCH_ACCOUNTS contains no valid accounts.", file=sys.stderr)
         return 1
+
+    raw_exempt_accounts = os.environ.get(
+        "WATCH_FAIL_EXEMPT_ACCOUNTS", DEFAULT_WATCH_FAIL_EXEMPT_ACCOUNTS
+    )
+    exempt_accounts = {acc.lower() for acc in _parse_accounts(raw_exempt_accounts)}
 
     raw_window = os.environ.get("WATCH_WINDOW_HOURS", str(DEFAULT_WATCH_WINDOW_HOURS))
     try:
@@ -149,7 +159,7 @@ def main() -> int:
     cutoff_utc = now_utc - timedelta(hours=window_hours)
 
     succeeded_accounts = 0
-    failed_accounts = 0
+    failed_accounts: list[str] = []
 
     for idx, account in enumerate(accounts):
         if idx > 0:
@@ -158,7 +168,7 @@ def main() -> int:
         try:
             posts = fetch_latest(account)
         except Exception as exc:
-            failed_accounts += 1
+            failed_accounts.append(account)
             print(f"Error fetching @{account}: {exc}", file=sys.stderr)
             continue
 
@@ -214,15 +224,47 @@ def main() -> int:
 
         state[account] = seen_list[-MAX_SEEN_IDS:]
 
+    exempt_failed = [
+        account for account in failed_accounts if account.lower() in exempt_accounts
+    ]
+    non_exempt_failed = [
+        account for account in failed_accounts if account.lower() not in exempt_accounts
+    ]
+
     if succeeded_accounts == 0:
-        print("Error: failed to fetch all configured accounts.", file=sys.stderr)
+        print(
+            f"Error: failed to fetch all configured accounts "
+            f"(failed: {_format_account_list(failed_accounts)}; "
+            f"exempt: {_format_account_list(exempt_failed)}; "
+            f"non-exempt: {_format_account_list(non_exempt_failed)}). "
+            f"Exiting with code 1.",
+            file=sys.stderr,
+        )
         return 1
 
     _save_state(STATE_FILE, state)
     print(
         f"Completed: {succeeded_accounts} account(s) succeeded, "
-        f"{failed_accounts} account(s) failed."
+        f"{len(failed_accounts)} account(s) failed."
     )
+    if non_exempt_failed:
+        print(
+            f"Error: non-exempt account fetch failure(s) detected "
+            f"(failed: {_format_account_list(failed_accounts)}; "
+            f"exempt: {_format_account_list(exempt_failed)}; "
+            f"non-exempt: {_format_account_list(non_exempt_failed)}). "
+            f"State was saved for succeeded accounts. Exiting with code 1.",
+            file=sys.stderr,
+        )
+        return 1
+    if exempt_failed:
+        print(
+            f"Note: failed account(s) are all exempt "
+            f"(failed: {_format_account_list(failed_accounts)}; "
+            f"exempt: {_format_account_list(exempt_failed)}). "
+            f"Exiting with code 0.",
+            file=sys.stderr,
+        )
     return 0
 
 
