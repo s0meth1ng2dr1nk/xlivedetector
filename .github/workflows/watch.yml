@@ -1,12 +1,15 @@
 name: X Watcher
 
-# Hourly poll of watched X accounts -> Discord notification for ticket posts.
-# Runs at minute 19 of every hour, around the clock.
+# Poll of watched X accounts -> Discord notification for ticket posts.
+# Runs twice an hour (minutes 19 and 47), around the clock: GitHub's
+# schedule often drops or delays runs, so two slots per hour double the
+# chances without much extra load. Duplicate runs are harmless (seen.json
+# dedup + the concurrency group below).
 # Manual run: Actions tab -> X Watcher -> Run workflow.
 
 on:
   schedule:
-    - cron: "19 * * * *"
+    - cron: "19,47 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -45,4 +48,3 @@ jobs:
               git push origin main
             fi
           fi
-
