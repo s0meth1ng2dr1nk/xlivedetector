@@ -27,6 +27,15 @@ WEAK_SIGNAL_GROUPS: tuple[tuple[str, ...], ...] = (
     ("公演",),
 )
 
+MERCH_TERMS: tuple[str, ...] = (
+    "通販",
+    "グッズ",
+    "受注",
+    "POP UP",
+    "POPUP",
+    "ポップアップ",
+)
+
 _URL_RE = re.compile(r"https?://\S+")
 
 _DATETIME_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -47,6 +56,11 @@ def _has_datetime_expression(text: str) -> bool:
     return any(pattern.search(text) for pattern in _DATETIME_PATTERNS)
 
 
+def _has_merch_term(text: str) -> bool:
+    lowered = text.lower()
+    return any(term.lower() in lowered for term in MERCH_TERMS)
+
+
 def is_target_post(text: str) -> bool:
     """Return True if text suggests a live-event ticket application or sales start."""
     if not text:
@@ -60,13 +74,14 @@ def is_target_post(text: str) -> bool:
     weak_count = sum(
         1 for group in WEAK_SIGNAL_GROUPS if any(keyword in cleaned for keyword in group)
     )
-    if weak_count >= 2:
-        return True
+    weak_match = weak_count >= 2 or (
+        weak_count == 1 and _has_datetime_expression(cleaned)
+    )
 
-    if weak_count == 1 and _has_datetime_expression(cleaned):
-        return True
+    if weak_match and _has_merch_term(cleaned):
+        return False
 
-    return False
+    return weak_match
 
 
 def _run_self_test() -> None:
@@ -149,6 +164,32 @@ def _run_self_test() -> None:
             "",
             False,
             "empty string",
+        ),
+        # Merch veto on weak-signal matches
+        (
+            "【POP UP SHOP】事後通販の受付期間まもなく終了！グッズのご注文は12/7 23:59まで！ https://example.com/shop",
+            False,
+            "merch veto (rule C): POP UP SHOP + 通販/グッズ + 受付 + date/time",
+        ),
+        (
+            "1stライブ公式グッズの受注通販を受付中！受付は12月10日 23:59まで。",
+            False,
+            "merch veto (rule B): ライブ + 受付 + グッズ/受注/通販",
+        ),
+        (
+            "ポップアップストアの事後通販は12/7 23:59で受付が終了します。",
+            False,
+            "merch veto (rule C): ポップアップ/通販 + 受付 + date/time",
+        ),
+        (
+            "【お知らせ】1stライブのチケット先行受付スタート！あわせて公式グッズの通販もご案内中です。",
+            True,
+            "strong signal overrides merch veto: チケット先行/先行受付 + グッズ/通販",
+        ),
+        (
+            "次回公演の抽選受付は12/7 23:59までとなります。",
+            True,
+            "weak-path non-merch post still matches: 公演 + 受付 + date/time",
         ),
     ]
 
