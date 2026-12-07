@@ -27,6 +27,8 @@ MAX_SEEN_IDS = 200
 MAX_TEXT_LENGTH = 500
 INTER_ACCOUNT_DELAY_SECONDS = 60
 DISCORD_TIMEOUT_SECONDS = 20
+DISCORD_MAX_ATTEMPTS = 3
+DISCORD_RETRY_DELAY_SECONDS = 10
 
 JST = timezone(timedelta(hours=9), name="JST")
 
@@ -84,6 +86,7 @@ def _send_discord_notification(
     text: str,
     url: str,
     created_at: datetime,
+    post_id: str | None = None,
 ) -> None:
     body = _truncate_text(text, MAX_TEXT_LENGTH)
     posted_jst = _format_jst(created_at)
@@ -94,17 +97,58 @@ def _send_discord_notification(
         f"{url}"
     )
     payload = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        webhook_url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "xlivedetector-watcher/1.0",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=DISCORD_TIMEOUT_SECONDS) as resp:
-        resp.read()
+    target = f"@{account} post {post_id}" if post_id else f"@{account}"
+    last_error: Exception | None = None
+
+    for attempt in range(1, DISCORD_MAX_ATTEMPTS + 1):
+        req = urllib.request.Request(
+            webhook_url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "xlivedetector-watcher/1.0",
+            },
+            method="POST",
+        )
+        status: int | None = None
+        try:
+            with urllib.request.urlopen(req, timeout=DISCORD_TIMEOUT_SECONDS) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                resp.read()
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            print(
+                f"[discord] {target} attempt {attempt}/{DISCORD_MAX_ATTEMPTS}: "
+                f"HTTP {exc.code} ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            last_error = exc
+            status_part = f"HTTP {status} " if status is not None else ""
+            print(
+                f"[discord] {target} attempt {attempt}/{DISCORD_MAX_ATTEMPTS}: "
+                f"{status_part}failed ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+            )
+        else:
+            status_part = f"HTTP {status}" if status is not None else "OK"
+            print(
+                f"[discord] {target} attempt {attempt}/{DISCORD_MAX_ATTEMPTS}: "
+                f"{status_part}",
+                file=sys.stderr,
+            )
+            return
+
+        if attempt < DISCORD_MAX_ATTEMPTS:
+            time.sleep(DISCORD_RETRY_DELAY_SECONDS)
+
+    raise RuntimeError(
+        f"Failed to send Discord notification for {target} "
+        f"after {DISCORD_MAX_ATTEMPTS} attempts: "
+        f"{type(last_error).__name__}: {last_error}"
+    ) from last_error
 
 
 def _parse_accounts(raw: str) -> list[str]:
@@ -160,6 +204,7 @@ def main() -> int:
 
     succeeded_accounts = 0
     failed_accounts: list[str] = []
+    failed_sends: list[tuple[str, str]] = []
 
     for idx, account in enumerate(accounts):
         if idx > 0:
@@ -210,8 +255,10 @@ def main() -> int:
                     text=text,
                     url=url,
                     created_at=created_dt,
+                    post_id=post_id,
                 )
             except Exception as exc:
+                failed_sends.append((account, post_id))
                 print(
                     f"Error sending Discord notification for @{account} post {post_id}: {exc}",
                     file=sys.stderr,
@@ -245,14 +292,28 @@ def main() -> int:
     _save_state(STATE_FILE, state)
     print(
         f"Completed: {succeeded_accounts} account(s) succeeded, "
-        f"{len(failed_accounts)} account(s) failed."
+        f"{len(failed_accounts)} account(s) failed, "
+        f"{len(failed_sends)} notification(s) failed to send."
     )
-    if non_exempt_failed:
+    if non_exempt_failed or failed_sends:
+        failure_reasons: list[str] = []
+        if non_exempt_failed:
+            failure_reasons.append(
+                f"non-exempt account fetch failure(s) "
+                f"(failed: {_format_account_list(failed_accounts)}; "
+                f"exempt: {_format_account_list(exempt_failed)}; "
+                f"non-exempt: {_format_account_list(non_exempt_failed)})"
+            )
+        if failed_sends:
+            failed_send_desc = ", ".join(
+                f"@{acc}:{pid}" for acc, pid in failed_sends
+            )
+            failure_reasons.append(
+                f"Discord notification send failure(s) "
+                f"({len(failed_sends)}: {failed_send_desc})"
+            )
         print(
-            f"Error: non-exempt account fetch failure(s) detected "
-            f"(failed: {_format_account_list(failed_accounts)}; "
-            f"exempt: {_format_account_list(exempt_failed)}; "
-            f"non-exempt: {_format_account_list(non_exempt_failed)}). "
+            f"Error: {'; '.join(failure_reasons)}. "
             f"State was saved for succeeded accounts. Exiting with code 1.",
             file=sys.stderr,
         )
