@@ -47,6 +47,10 @@ def _format_jst(dt: datetime) -> str:
     return dt.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S JST")
 
 
+def _format_heartbeat_jst(dt: datetime) -> str:
+    return dt.astimezone(JST).strftime("%Y-%m-%d %H:%M JST")
+
+
 def _truncate_text(text: str, limit: int = MAX_TEXT_LENGTH) -> str:
     if len(text) <= limit:
         return text
@@ -80,24 +84,12 @@ def _save_state(path: Path, state: dict[str, list[str]]) -> None:
     tmp_path.replace(path)
 
 
-def _send_discord_notification(
+def _send_discord_message(
     webhook_url: str,
-    account: str,
-    text: str,
-    url: str,
-    created_at: datetime,
-    post_id: str | None = None,
+    content: str,
+    target: str,
 ) -> None:
-    body = _truncate_text(text, MAX_TEXT_LENGTH)
-    posted_jst = _format_jst(created_at)
-    content = (
-        f"**@{account}** のチケット関連投稿\n"
-        f"投稿日時: {posted_jst}\n"
-        f"{body}\n"
-        f"{url}"
-    )
     payload = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
-    target = f"@{account} post {post_id}" if post_id else f"@{account}"
     last_error: Exception | None = None
 
     for attempt in range(1, DISCORD_MAX_ATTEMPTS + 1):
@@ -145,10 +137,43 @@ def _send_discord_notification(
             time.sleep(DISCORD_RETRY_DELAY_SECONDS)
 
     raise RuntimeError(
-        f"Failed to send Discord notification for {target} "
+        f"Failed to send Discord message for {target} "
         f"after {DISCORD_MAX_ATTEMPTS} attempts: "
         f"{type(last_error).__name__}: {last_error}"
     ) from last_error
+
+
+def _send_discord_heartbeat(webhook_url: str, started_at: datetime) -> None:
+    content = _format_heartbeat_jst(started_at)
+    _send_discord_message(
+        webhook_url=webhook_url,
+        content=content,
+        target="heartbeat",
+    )
+
+
+def _send_discord_notification(
+    webhook_url: str,
+    account: str,
+    text: str,
+    url: str,
+    created_at: datetime,
+    post_id: str | None = None,
+) -> None:
+    body = _truncate_text(text, MAX_TEXT_LENGTH)
+    posted_jst = _format_jst(created_at)
+    content = (
+        f"**@{account}** のチケット関連投稿\n"
+        f"投稿日時: {posted_jst}\n"
+        f"{body}\n"
+        f"{url}"
+    )
+    target = f"@{account} post {post_id}" if post_id else f"@{account}"
+    _send_discord_message(
+        webhook_url=webhook_url,
+        content=content,
+        target=target,
+    )
 
 
 def _parse_accounts(raw: str) -> list[str]:
@@ -193,13 +218,22 @@ def main() -> int:
         )
         return 1
 
+    now_utc = datetime.now(timezone.utc)
+    try:
+        _send_discord_heartbeat(webhook_url=webhook_url, started_at=now_utc)
+    except Exception as exc:
+        print(
+            f"Error sending Discord heartbeat: {exc}. Aborting run with code 1.",
+            file=sys.stderr,
+        )
+        return 1
+
     state, is_first_run = _load_state(STATE_FILE)
     if is_first_run:
         print(
             f"State file {STATE_FILE} does not exist; initializing seen IDs without notifying."
         )
 
-    now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc - timedelta(hours=window_hours)
 
     succeeded_accounts = 0
