@@ -20,9 +20,6 @@ USER_AGENT = (
 )
 
 FXTWITTER_RSS_URL = "https://fxtwitter.com/{screen_name}/feed.xml"
-SYNDICATION_URL = (
-    "https://syndication.twitter.com/srv/timeline-profile/screen-name/{screen_name}"
-)
 
 REQUEST_TIMEOUT = 20
 RSS_MAX_ATTEMPTS = 3
@@ -32,17 +29,9 @@ _TAG_BR_RE = re.compile(r"<(?:br\s*/?|/p|/div)>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _STATUS_ID_RE = re.compile(r"/status(?:es)?/(\d+)")
 _LINK_USER_RE = re.compile(r"https?://[^/]+/([^/]+)/status(?:es)?/\d+", re.IGNORECASE)
-_NEXT_DATA_RE = re.compile(
-    r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
-    re.DOTALL | re.IGNORECASE,
-)
 
 
-class RateLimitError(RuntimeError):
-    """Raised when an upstream endpoint responds with HTTP 429."""
-
-
-def _http_get(url: str, accept: str = "*/*") -> str:
+def _http_get(url: str, accept: str = "*/*") -> tuple[int | None, str]:
     req = urllib.request.Request(
         url,
         headers={
@@ -52,8 +41,11 @@ def _http_get(url: str, accept: str = "*/*") -> str:
         },
     )
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        status = getattr(resp, "status", None)
+        if status is None and hasattr(resp, "getcode"):
+            status = resp.getcode()
         charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.read().decode(charset, errors="replace")
+        return status, resp.read().decode(charset, errors="replace")
 
 
 def _clean_html(raw: str) -> str:
@@ -74,22 +66,6 @@ def _to_iso_utc(dt: datetime) -> str:
 
 def _parse_rfc822_date(value: str) -> str:
     dt = email.utils.parsedate_to_datetime(value.strip())
-    return _to_iso_utc(dt)
-
-
-def _parse_twitter_date(value: str) -> str:
-    raw = value.strip()
-    try:
-        dt = datetime.strptime(raw, "%a %b %d %H:%M:%S %z %Y")
-        return _to_iso_utc(dt)
-    except ValueError:
-        pass
-    try:
-        dt = email.utils.parsedate_to_datetime(raw)
-        return _to_iso_utc(dt)
-    except (TypeError, ValueError):
-        pass
-    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     return _to_iso_utc(dt)
 
 
@@ -123,11 +99,7 @@ def _is_reply_rss(title: str, text: str) -> bool:
     return False
 
 
-def _fetch_from_fxtwitter_rss(screen_name: str, limit: int) -> list[dict]:
-    url = FXTWITTER_RSS_URL.format(screen_name=screen_name)
-    xml_text = _http_get(
-        url, accept="application/rss+xml, application/xml, text/xml, */*"
-    )
+def _parse_fxtwitter_rss(xml_text: str, screen_name: str, limit: int) -> list[dict]:
     root = ET.fromstring(xml_text)
 
     channel = root.find("channel")
@@ -197,131 +169,58 @@ def _fetch_from_fxtwitter_rss(screen_name: str, limit: int) -> list[dict]:
     return items
 
 
-def _fetch_from_syndication(screen_name: str, limit: int) -> list[dict]:
-    url = SYNDICATION_URL.format(screen_name=screen_name)
-    try:
-        html_text = _http_get(
-            url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        )
-    except urllib.error.HTTPError as exc:
-        if exc.code == 429:
-            raise RateLimitError(
-                f"Syndication endpoint returned HTTP 429 for {screen_name}"
-            ) from exc
-        raise
-
-    match = _NEXT_DATA_RE.search(html_text)
-    if not match:
-        raise ValueError("Syndication HTML missing __NEXT_DATA__ script tag")
-
-    data = json.loads(match.group(1))
-    timeline = (
-        data.get("props", {})
-        .get("pageProps", {})
-        .get("timeline", {})
-    )
-    entries = timeline.get("entries")
-    if not isinstance(entries, list):
-        raise ValueError("Syndication __NEXT_DATA__ missing timeline.entries list")
-
-    items: list[dict] = []
-    seen_ids: set[str] = set()
-    target_lower = screen_name.lower()
-
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        content = entry.get("content")
-        if not isinstance(content, dict):
-            continue
-        tweet = content.get("tweet")
-        if not isinstance(tweet, dict):
-            continue
-
-        # Skip retweets
-        if tweet.get("retweeted_status") or tweet.get("retweeted_status_result"):
-            continue
-
-        # Keep only posts authored by screen_name
-        user = tweet.get("user") or {}
-        author = str(user.get("screen_name") or "").strip()
-        if author.lower() != target_lower:
-            continue
-
-        # Skip replies
-        if (
-            tweet.get("in_reply_to_status_id_str")
-            or tweet.get("in_reply_to_status_id")
-            or tweet.get("in_reply_to_screen_name")
-            or tweet.get("in_reply_to_user_id_str")
-        ):
-            continue
-
-        post_id = str(tweet.get("id_str") or tweet.get("id") or "").strip()
-        if not post_id or post_id in seen_ids:
-            continue
-
-        raw_text = tweet.get("full_text") or tweet.get("text") or ""
-        text = html.unescape(str(raw_text)).strip()
-        if text.startswith("RT @") or text.startswith("@"):
-            continue
-
-        raw_created = str(tweet.get("created_at") or "").strip()
-        if not raw_created:
-            continue
-        try:
-            created_at = _parse_twitter_date(raw_created)
-        except ValueError:
-            continue
-
-        permalink = str(tweet.get("permalink") or "").strip()
-        if permalink.startswith("/"):
-            post_url = f"https://x.com{permalink}"
-        elif permalink.startswith("http"):
-            post_url = permalink
-        else:
-            post_url = f"https://x.com/{screen_name}/status/{post_id}"
-
-        seen_ids.add(post_id)
-        items.append(
-            {
-                "id": post_id,
-                "text": text,
-                "created_at": created_at,
-                "url": post_url,
-            }
-        )
-
-    items.sort(key=lambda x: x["created_at"], reverse=True)
-    return items[:limit]
-
-
 def fetch_latest(screen_name: str, limit: int = 20) -> list[dict]:
-    """Fetch latest original posts by screen_name.
+    """Fetch latest original posts by screen_name via FxTwitter RSS.
 
-    Tries FxTwitter RSS first (up to RSS_MAX_ATTEMPTS attempts), then falls
-    back to Twitter Syndication once. Raises RuntimeError if both methods fail.
+    Retries up to RSS_MAX_ATTEMPTS times with RSS_RETRY_DELAY_SECONDS between
+    attempts, logging each attempt to stderr. An empty list (all items filtered
+    out) is returned normally. Raises RuntimeError if all attempts fail.
     """
     screen_name = screen_name.strip().lstrip("@")
     if not screen_name:
         raise ValueError("screen_name must not be empty")
 
-    rss_error: Exception | None = None
-    for attempt in range(1, RSS_MAX_ATTEMPTS + 1):
-        try:
-            return _fetch_from_fxtwitter_rss(screen_name, limit)
-        except Exception as exc:
-            rss_error = exc
-            if attempt < RSS_MAX_ATTEMPTS:
-                time.sleep(RSS_RETRY_DELAY_SECONDS)
+    url = FXTWITTER_RSS_URL.format(screen_name=screen_name)
+    last_error: Exception | None = None
 
-    try:
-        return _fetch_from_syndication(screen_name, limit)
-    except Exception as syn_error:
-        raise RuntimeError(
-            f"Failed to fetch posts for @{screen_name}: "
-            f"RSS error=({rss_error}); Syndication error=({syn_error})"
-        ) from syn_error
+    for attempt in range(1, RSS_MAX_ATTEMPTS + 1):
+        status: int | None = None
+        try:
+            status, xml_text = _http_get(
+                url, accept="application/rss+xml, application/xml, text/xml, */*"
+            )
+            items = _parse_fxtwitter_rss(xml_text, screen_name, limit)
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            print(
+                f"[rss] @{screen_name} attempt {attempt}/{RSS_MAX_ATTEMPTS}: "
+                f"HTTP {exc.code} ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            last_error = exc
+            status_part = f"HTTP {status} " if status is not None else ""
+            print(
+                f"[rss] @{screen_name} attempt {attempt}/{RSS_MAX_ATTEMPTS}: "
+                f"{status_part}failed ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+            )
+        else:
+            status_part = f"HTTP {status}" if status is not None else "OK"
+            print(
+                f"[rss] @{screen_name} attempt {attempt}/{RSS_MAX_ATTEMPTS}: "
+                f"{status_part} ({len(items)} item(s))",
+                file=sys.stderr,
+            )
+            return items
+
+        if attempt < RSS_MAX_ATTEMPTS:
+            time.sleep(RSS_RETRY_DELAY_SECONDS)
+
+    raise RuntimeError(
+        f"Failed to fetch RSS for @{screen_name} after {RSS_MAX_ATTEMPTS} attempts: "
+        f"{type(last_error).__name__}: {last_error}"
+    ) from last_error
 
 
 def main() -> int:
