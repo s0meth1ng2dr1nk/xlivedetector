@@ -37,6 +37,7 @@ MERCH_TERMS: tuple[str, ...] = (
 )
 
 _URL_RE = re.compile(r"https?://\S+")
+_HASHTAG_RE = re.compile(r"[#＃]\S+")
 
 _DATETIME_PATTERNS: tuple[re.Pattern[str], ...] = (
     # e.g. 12月10日, 1月5日
@@ -67,6 +68,7 @@ def is_target_post(text: str) -> bool:
         return False
 
     cleaned = _URL_RE.sub(" ", text)
+    cleaned = _HASHTAG_RE.sub(" ", cleaned)
 
     if any(keyword in cleaned for keyword in STRONG_SIGNALS):
         return True
@@ -190,6 +192,27 @@ def _run_self_test() -> None:
             "次回公演の抽選受付は12/7 23:59までとなります。",
             True,
             "weak-path non-merch post still matches: 公演 + 受付 + date/time",
+        ),
+        # Hashtag exclusion
+        (
+            "L高のCMを公開中！ただいま入学受付中！詳細はこちら https://example.com/lhigh #イキヅライブ",
+            False,
+            "hashtag excluded (weak signal): 入学受付中 + #イキヅライブ",
+        ),
+        (
+            "本日もお知らせをお届けします！詳細は公式サイトをご確認ください。 #チケット先行 #イキヅライブ",
+            False,
+            "hashtag excluded (strong signal): #チケット先行 only in hashtag",
+        ),
+        (
+            "ただいま入学受付中です！詳細はこちら #12月10日 #イキヅライブ",
+            False,
+            "hashtag excluded (date/time): date only in hashtag",
+        ),
+        (
+            "次回ライブのチケット情報を公開しました！ #グッズ",
+            True,
+            "hashtag excluded (merch veto): #グッズ in hashtag does not veto",
         ),
     ]
 
