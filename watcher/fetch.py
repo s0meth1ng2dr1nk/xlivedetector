@@ -7,7 +7,6 @@ import html
 import json
 import re
 import sys
-import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -22,8 +21,6 @@ USER_AGENT = (
 FXTWITTER_RSS_URL = "https://fxtwitter.com/{screen_name}/feed.xml"
 
 REQUEST_TIMEOUT = 20
-RSS_MAX_ATTEMPTS = 3
-RSS_RETRY_DELAY_SECONDS = 30
 
 _TAG_BR_RE = re.compile(r"<(?:br\s*/?|/p|/div)>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -169,58 +166,59 @@ def _parse_fxtwitter_rss(xml_text: str, screen_name: str, limit: int) -> list[di
     return items
 
 
-def fetch_latest(screen_name: str, limit: int = 20) -> list[dict]:
+def fetch_latest(
+    screen_name: str,
+    limit: int = 20,
+    round_num: int | None = None,
+) -> list[dict]:
     """Fetch latest original posts by screen_name via FxTwitter RSS.
 
-    Retries up to RSS_MAX_ATTEMPTS times with RSS_RETRY_DELAY_SECONDS between
-    attempts, logging each attempt to stderr. An empty list (all items filtered
-    out) is returned normally. Raises RuntimeError if all attempts fail.
+    Performs a single attempt and logs the result (round number when provided,
+    account, HTTP status or error) to stderr. An empty list (all items filtered
+    out) is returned normally. Raises RuntimeError on failure.
     """
     screen_name = screen_name.strip().lstrip("@")
     if not screen_name:
         raise ValueError("screen_name must not be empty")
 
     url = FXTWITTER_RSS_URL.format(screen_name=screen_name)
-    last_error: Exception | None = None
+    round_prefix = f"round {round_num} " if round_num is not None else ""
+    status: int | None = None
 
-    for attempt in range(1, RSS_MAX_ATTEMPTS + 1):
-        status: int | None = None
-        try:
-            status, xml_text = _http_get(
-                url, accept="application/rss+xml, application/xml, text/xml, */*"
-            )
-            items = _parse_fxtwitter_rss(xml_text, screen_name, limit)
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            print(
-                f"[rss] @{screen_name} attempt {attempt}/{RSS_MAX_ATTEMPTS}: "
-                f"HTTP {exc.code} ({type(exc).__name__}: {exc})",
-                file=sys.stderr,
-            )
-        except Exception as exc:
-            last_error = exc
-            status_part = f"HTTP {status} " if status is not None else ""
-            print(
-                f"[rss] @{screen_name} attempt {attempt}/{RSS_MAX_ATTEMPTS}: "
-                f"{status_part}failed ({type(exc).__name__}: {exc})",
-                file=sys.stderr,
-            )
-        else:
-            status_part = f"HTTP {status}" if status is not None else "OK"
-            print(
-                f"[rss] @{screen_name} attempt {attempt}/{RSS_MAX_ATTEMPTS}: "
-                f"{status_part} ({len(items)} item(s))",
-                file=sys.stderr,
-            )
-            return items
-
-        if attempt < RSS_MAX_ATTEMPTS:
-            time.sleep(RSS_RETRY_DELAY_SECONDS)
-
-    raise RuntimeError(
-        f"Failed to fetch RSS for @{screen_name} after {RSS_MAX_ATTEMPTS} attempts: "
-        f"{type(last_error).__name__}: {last_error}"
-    ) from last_error
+    try:
+        status, xml_text = _http_get(
+            url, accept="application/rss+xml, application/xml, text/xml, */*"
+        )
+        items = _parse_fxtwitter_rss(xml_text, screen_name, limit)
+    except urllib.error.HTTPError as exc:
+        print(
+            f"[rss] {round_prefix}@{screen_name}: "
+            f"HTTP {exc.code} ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        raise RuntimeError(
+            f"Failed to fetch RSS for @{screen_name}: "
+            f"HTTP {exc.code} ({type(exc).__name__}: {exc})"
+        ) from exc
+    except Exception as exc:
+        status_part = f"HTTP {status} " if status is not None else ""
+        print(
+            f"[rss] {round_prefix}@{screen_name}: "
+            f"{status_part}failed ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        raise RuntimeError(
+            f"Failed to fetch RSS for @{screen_name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    else:
+        status_part = f"HTTP {status}" if status is not None else "OK"
+        print(
+            f"[rss] {round_prefix}@{screen_name}: "
+            f"{status_part} ({len(items)} item(s))",
+            file=sys.stderr,
+        )
+        return items
 
 
 def main() -> int:

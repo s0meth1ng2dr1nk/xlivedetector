@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -25,10 +26,15 @@ DEFAULT_WATCH_WINDOW_HOURS = 48.0
 STATE_FILE = Path("state/seen.json")
 MAX_SEEN_IDS = 200
 MAX_TEXT_LENGTH = 500
-INTER_ACCOUNT_DELAY_SECONDS = 60
+ROUND_RETRY_DELAY_SECONDS = 300
 DISCORD_TIMEOUT_SECONDS = 20
 DISCORD_MAX_ATTEMPTS = 3
 DISCORD_RETRY_DELAY_SECONDS = 10
+GIT_AUTHOR_NAME = "github-actions[bot]"
+GIT_AUTHOR_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+GIT_COMMIT_MESSAGE = "Update watcher seen state"
+GIT_PUSH_REMOTE = "origin"
+GIT_PUSH_BRANCH = "main"
 
 JST = timezone(timedelta(hours=9), name="JST")
 
@@ -72,16 +78,82 @@ def _load_state(path: Path) -> tuple[dict[str, list[str]], bool]:
     return state, False
 
 
-def _save_state(path: Path, state: dict[str, list[str]]) -> None:
+def _save_state(path: Path, state: dict[str, list[str]]) -> bool:
+    """Atomically save seen state. Returns True if file was created or changed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     trimmed = {
         account: ids[-MAX_SEEN_IDS:] for account, ids in state.items()
     }
+    new_content = json.dumps(trimmed, ensure_ascii=False, indent=2) + "\n"
+    old_content: str | None = None
+    if path.exists():
+        try:
+            old_content = path.read_text(encoding="utf-8")
+        except OSError:
+            old_content = None
+    if old_content == new_content:
+        return False
+
     tmp_path = path.with_suffix(".json.tmp")
     with tmp_path.open("w", encoding="utf-8") as fh:
-        json.dump(trimmed, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
+        fh.write(new_content)
     tmp_path.replace(path)
+    return True
+
+
+def _is_github_actions() -> bool:
+    return os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
+
+
+def _run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _commit_and_push_state(state_file: Path) -> None:
+    add_res = _run_git(["add", str(state_file)])
+    if add_res.returncode != 0:
+        raise RuntimeError(
+            f"git add failed (code {add_res.returncode}): "
+            f"{add_res.stderr.strip() or add_res.stdout.strip()}"
+        )
+
+    diff_res = _run_git(["diff", "--cached", "--quiet", "--", str(state_file)])
+    if diff_res.returncode == 0:
+        return
+    if diff_res.returncode != 1:
+        raise RuntimeError(
+            f"git diff --cached failed (code {diff_res.returncode}): "
+            f"{diff_res.stderr.strip() or diff_res.stdout.strip()}"
+        )
+
+    commit_res = _run_git(
+        [
+            "-c",
+            f"user.name={GIT_AUTHOR_NAME}",
+            "-c",
+            f"user.email={GIT_AUTHOR_EMAIL}",
+            "commit",
+            "-m",
+            GIT_COMMIT_MESSAGE,
+        ]
+    )
+    if commit_res.returncode != 0:
+        raise RuntimeError(
+            f"git commit failed (code {commit_res.returncode}): "
+            f"{commit_res.stderr.strip() or commit_res.stdout.strip()}"
+        )
+
+    push_res = _run_git(["push", GIT_PUSH_REMOTE, GIT_PUSH_BRANCH])
+    if push_res.returncode != 0:
+        raise RuntimeError(
+            f"git push failed (code {push_res.returncode}): "
+            f"{push_res.stderr.strip() or push_res.stdout.strip()}"
+        )
 
 
 def _send_discord_message(
@@ -236,75 +308,115 @@ def main() -> int:
 
     cutoff_utc = now_utc - timedelta(hours=window_hours)
 
-    succeeded_accounts = 0
-    failed_accounts: list[str] = []
+    pending_accounts: list[str] = list(accounts)
+    succeeded_accounts: list[str] = []
     failed_sends: list[tuple[str, str]] = []
+    failed_pushes: list[str] = []
+    round_num = 0
 
-    for idx, account in enumerate(accounts):
-        if idx > 0:
-            time.sleep(INTER_ACCOUNT_DELAY_SECONDS)
+    while pending_accounts:
+        round_num += 1
+        next_pending: list[str] = []
 
-        try:
-            posts = fetch_latest(account)
-        except Exception as exc:
-            failed_accounts.append(account)
-            print(f"Error fetching @{account}: {exc}", file=sys.stderr)
-            continue
-
-        succeeded_accounts += 1
-        seen_list = list(state.get(account, []))
-        seen_set = set(seen_list)
-
-        # Process oldest-to-newest so notifications arrive chronologically
-        # and newest IDs remain at the tail of seen_list.
-        ordered_posts = sorted(posts, key=lambda p: p.get("created_at", ""))
-
-        for post in ordered_posts:
-            post_id = str(post.get("id") or "").strip()
-            if not post_id or post_id in seen_set:
-                continue
-
-            if is_first_run:
-                seen_list.append(post_id)
-                seen_set.add(post_id)
-                continue
-
-            created_dt = _parse_iso_datetime(str(post.get("created_at") or ""))
-            if created_dt is None or created_dt < cutoff_utc:
-                seen_list.append(post_id)
-                seen_set.add(post_id)
-                continue
-
-            text = str(post.get("text") or "")
-            if not is_target_post(text):
-                seen_list.append(post_id)
-                seen_set.add(post_id)
-                continue
-
-            url = str(post.get("url") or f"https://x.com/{account}/status/{post_id}")
+        for account in pending_accounts:
             try:
-                _send_discord_notification(
-                    webhook_url=webhook_url,
-                    account=account,
-                    text=text,
-                    url=url,
-                    created_at=created_dt,
-                    post_id=post_id,
-                )
+                posts = fetch_latest(account, round_num=round_num)
             except Exception as exc:
-                failed_sends.append((account, post_id))
+                next_pending.append(account)
                 print(
-                    f"Error sending Discord notification for @{account} post {post_id}: {exc}",
+                    f"Error fetching @{account} (round {round_num}): {exc}",
                     file=sys.stderr,
                 )
                 continue
 
-            seen_list.append(post_id)
-            seen_set.add(post_id)
-            print(f"Notified @{account} post {post_id}")
+            succeeded_accounts.append(account)
+            seen_list = list(state.get(account, []))
+            seen_set = set(seen_list)
 
-        state[account] = seen_list[-MAX_SEEN_IDS:]
+            # Process oldest-to-newest so notifications arrive chronologically
+            # and newest IDs remain at the tail of seen_list.
+            ordered_posts = sorted(posts, key=lambda p: p.get("created_at", ""))
 
+            for post in ordered_posts:
+                post_id = str(post.get("id") or "").strip()
+                if not post_id or post_id in seen_set:
+                    continue
+
+                if is_first_run:
+                    seen_list.append(post_id)
+                    seen_set.add(post_id)
+                    continue
+
+                created_dt = _parse_iso_datetime(str(post.get("created_at") or ""))
+                if created_dt is None or created_dt < cutoff_utc:
+                    seen_list.append(post_id)
+                    seen_set.add(post_id)
+                    continue
+
+                text = str(post.get("text") or "")
+                if not is_target_post(text):
+                    seen_list.append(post_id)
+                    seen_set.add(post_id)
+                    continue
+
+                url = str(post.get("url") or f"https://x.com/{account}/status/{post_id}")
+                try:
+                    _send_discord_notification(
+                        webhook_url=webhook_url,
+                        account=account,
+                        text=text,
+                        url=url,
+                        created_at=created_dt,
+                        post_id=post_id,
+                    )
+                except Exception as exc:
+                    failed_sends.append((account, post_id))
+                    print(
+                        f"Error sending Discord notification for @{account} post {post_id}: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
+
+                seen_list.append(post_id)
+                seen_set.add(post_id)
+                print(f"Notified @{account} post {post_id}")
+
+            state[account] = seen_list[-MAX_SEEN_IDS:]
+            state_changed = _save_state(STATE_FILE, state)
+            if state_changed and _is_github_actions():
+                try:
+                    _commit_and_push_state(STATE_FILE)
+                except Exception as exc:
+                    failed_pushes.append(account)
+                    print(
+                        f"Error committing/pushing state for @{account}: {exc}",
+                        file=sys.stderr,
+                    )
+
+        pending_accounts = next_pending
+        if not pending_accounts:
+            break
+
+        non_exempt_pending = [
+            acc for acc in pending_accounts if acc.lower() not in exempt_accounts
+        ]
+        if not non_exempt_pending:
+            print(
+                f"Note: only exempt account(s) remain after round {round_num} "
+                f"({_format_account_list(pending_accounts)}); stopping without waiting.",
+                file=sys.stderr,
+            )
+            break
+
+        print(
+            f"Round {round_num} finished with pending account(s): "
+            f"{_format_account_list(pending_accounts)}. "
+            f"Waiting {ROUND_RETRY_DELAY_SECONDS}s before round {round_num + 1}...",
+            file=sys.stderr,
+        )
+        time.sleep(ROUND_RETRY_DELAY_SECONDS)
+
+    failed_accounts = pending_accounts
     exempt_failed = [
         account for account in failed_accounts if account.lower() in exempt_accounts
     ]
@@ -312,7 +424,7 @@ def main() -> int:
         account for account in failed_accounts if account.lower() not in exempt_accounts
     ]
 
-    if succeeded_accounts == 0:
+    if not succeeded_accounts:
         print(
             f"Error: failed to fetch all configured accounts "
             f"(failed: {_format_account_list(failed_accounts)}; "
@@ -323,13 +435,13 @@ def main() -> int:
         )
         return 1
 
-    _save_state(STATE_FILE, state)
     print(
-        f"Completed: {succeeded_accounts} account(s) succeeded, "
+        f"Completed: {len(succeeded_accounts)} account(s) succeeded, "
         f"{len(failed_accounts)} account(s) failed, "
-        f"{len(failed_sends)} notification(s) failed to send."
+        f"{len(failed_sends)} notification(s) failed to send, "
+        f"{len(failed_pushes)} state push(es) failed."
     )
-    if non_exempt_failed or failed_sends:
+    if non_exempt_failed or failed_sends or failed_pushes:
         failure_reasons: list[str] = []
         if non_exempt_failed:
             failure_reasons.append(
@@ -345,6 +457,11 @@ def main() -> int:
             failure_reasons.append(
                 f"Discord notification send failure(s) "
                 f"({len(failed_sends)}: {failed_send_desc})"
+            )
+        if failed_pushes:
+            failure_reasons.append(
+                f"state git commit/push failure(s) "
+                f"({_format_account_list(failed_pushes)})"
             )
         print(
             f"Error: {'; '.join(failure_reasons)}. "
